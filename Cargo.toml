@@ -1,3 +1,6 @@
+[workspace]
+members = [".", "wasm"]
+
 [package]
 name = "kairos"
 version = "2.3.0"

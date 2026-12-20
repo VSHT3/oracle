@@ -1,3 +1,10 @@
+# Oracle
+
+The engine of the Oracle bot on [chronochess](https://chronochess.app): a fork of
+[Kairos](https://github.com/FirePlank/5d-chess-engine) by FirePlank (GPL-3.0-only), with 5D Chess Lab's
+browser wrapper in `wasm/`. Every change from upstream, and how it was measured against the unchanged
+engine, is listed in [FORK.md](FORK.md). Kairos's own README follows.
+
 # Kairos
 
 A Rust engine for [5D Chess With Multiverse Time Travel](https://www.5dchesswithmultiversetimetravel.com/).

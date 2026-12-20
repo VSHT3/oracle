@@ -1,0 +1,14 @@
+[package]
+name = "kairos-wasm"
+version = "0.1.0"
+description = "The Oracle's engine for the browser: Kairos behind a C ABI (from 5D Chess Lab's wasm/)"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+path = "lib.rs"
+
+[dependencies]
+kairos = { path = ".." }

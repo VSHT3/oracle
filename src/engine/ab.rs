@@ -931,6 +931,9 @@ pub struct AlphaBeta {
     /// `OwnBook`: play a book action (`book::Book::theory`) without searching when the root
     /// is a book position with one.
     own_book: bool,
+    /// With a fixed movetime: start another depth while any time is left, rather than only when
+    /// it can finish (the deadline aborts it, and what it found so far counts). Our fork (`FullTime`).
+    full_time: bool,
     /// Root actions playing any of these moves are not searched (`set_root_exclude`).
     root_exclude: Vec<FullMove>,
     /// Only root actions this allows are searched (`set_root_require`).
@@ -1504,6 +1507,7 @@ impl AlphaBeta {
             threads: 1,
             multipv: 1,
             own_book: false,
+            full_time: true,
             root_exclude: Vec::new(),
             root_require: None,
             mate_verify: MateVerify::Auto,
@@ -5570,6 +5574,10 @@ impl AlphaBeta {
             }
             return true;
         }
+        if key == "FullTime" {
+            self.full_time = value.as_f64().is_some_and(|x| x != 0.0);
+            return true;
+        }
         if key == "OwnBook" {
             self.own_book = match value {
                 OptionValue::Bool(b) => *b,
@@ -6361,10 +6369,12 @@ impl AlphaBeta {
                 break;
             }
             if let Some(d) = self.deadline {
-                // Do not start an iteration that cannot finish.
+                // Do not start an iteration that cannot finish (with `full_time` on a fixed
+                // movetime: start it anyway, the time is paid for).
                 let spent = start.elapsed();
                 let left = d.saturating_duration_since(Instant::now());
-                if left < spent {
+                let fixed = plan.is_some_and(|p| !p.clock);
+                if left < spent && !(self.full_time && fixed && left.as_millis() > 20) {
                     if spent.as_millis() as u64 >= free {
                         break;
                     }
