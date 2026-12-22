@@ -67,9 +67,12 @@ else
     exit 1
   fi
   [ "$PATCH" = "-" ] || git apply "$PATCH"
+# Without a book every shard generates its own openings and they repeat a few of them hundreds of
+# times: only for self-play data.
+if [ -n "${SELFPLAY:-}" ]; then BK=""; else BK="${BOOK:-data/books/mixed.g}"; fi
   jq -n --arg n "$NAME" --arg o "${OLD_SHA:-$BASE_SHA}" --arg tc "$TC" --argjson g "$GAMES" \
         --argjson e0 "$E0" --argjson e1 "$E1" --argjson sh "${SHARDS:-40}" \
-        --arg na "${NEW_ARGS:-}" --arg oa "${OLD_ARGS:-}" --arg b "${BASE:-self}" --arg bk "${BOOK:-}" --argjson ms "$(( ${MAX_MIN:-20} * 60 - 360 ))" --argjson th "${THREADS:-1}"         --argjson sp "$([ -n "${SELFPLAY:-}" ] && echo true || echo false)" --argjson bp "${BOOK_PLIES:-10}" --argjson bm "${BOOK_MARGIN:-1200}" --argjson sb "${SEED_BASE:-0}" --arg tcn "${TC_NEW:-}" \
+        --arg na "${NEW_ARGS:-}" --arg oa "${OLD_ARGS:-}" --arg b "${BASE:-self}" --arg bk "$BK" --argjson ms "$(( ${MAX_MIN:-20} * 60 - 360 ))" --argjson th "${THREADS:-1}"         --argjson sp "$([ -n "${SELFPLAY:-}" ] && echo true || echo false)" --argjson bp "${BOOK_PLIES:-10}" --argjson bm "${BOOK_MARGIN:-1200}" --argjson sb "${SEED_BASE:-0}" --arg tcn "${TC_NEW:-}" \
         '{name:$n, old:$o, games:$g, shards:$sh, tc:$tc, elo0:$e0, elo1:$e1, new_args:$na, old_args:$oa, base:$b, book:$bk, max_seconds:$ms, threads:$th, selfplay:$sp, book_plies:$bp, book_margin:$bm, seed_base:$sb, tc_new:$tcn}' \
         > .github/sprt.json
   git add -A && git commit -q -m "test: $NAME"
@@ -77,8 +80,8 @@ else
   for try in 1 2 3 4 5; do git push -q origin sprt && break; [ $try = 5 ] && exit 1; sleep 10; done
   ID=""
   for _ in $(seq 60); do
-    ID=$(gh run list --branch sprt --limit 10 --json databaseId,headSha,workflowName \
-         -q ".[] | select(.headSha==\"$SHA\" and .workflowName==\"SPRT remote\") | .databaseId" | head -1)
+    ID=$(timeout 60 gh run list --branch sprt --limit 10 --json databaseId,headSha,workflowName \
+         -q ".[] | select(.headSha==\"$SHA\" and .workflowName==\"SPRT remote\") | .databaseId" | head -1) || true
     [ -n "$ID" ] && break; sleep 5
   done
 fi
