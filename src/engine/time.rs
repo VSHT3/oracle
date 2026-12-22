@@ -17,6 +17,9 @@ const DELAY_SAFETY_DIV: u64 = 25;
 /// Below this many increments on the clock, an action gets most of one increment.
 const LOW_CLOCK_INCS: u64 = 6;
 
+/// The optimum of a flexible movetime, percent of it (see `TimePlan::flex`).
+const FLEX_OPTIMUM: u64 = 73;
+
 #[derive(Debug)]
 pub struct TimePlan {
     /// Time the action should take (ms); a clock plan scales it by the search's stability.
@@ -57,6 +60,13 @@ impl TimePlan {
         }
         let maximum = maximum.max(5);
         Some(TimePlan { optimum: optimum.clamp(5, maximum), maximum, clock: true, free: 0 })
+    }
+
+    /// `movetime` as an average (`FlexTime`): the clock's rules around it, up to `most` percent of
+    /// it. The optimum is set so that self-play turns take `movetime` on average.
+    pub fn flex(movetime: u64, most: u64) -> TimePlan {
+        let maximum = (movetime * most.max(100) / 100).max(5);
+        TimePlan { optimum: (movetime * FLEX_OPTIMUM / 100).clamp(1, maximum), maximum, clock: true, free: 0 }
     }
 
     /// Plan for a delay clock: the delay less a safety margin is free, and base time is

@@ -633,6 +633,8 @@ fn main() {
         "nnuerel" => nnuerel(&args[2..], &mut out),
         "labelpick" => labelpick(&args[2..], &mut out),
         "labelrun" => labelrun(&args[2..], &mut out),
+        #[cfg(feature = "treegen")]
+        "treegen" => treegen(&args[2..], &mut out),
         "netcheck" => {
             // Residuals of the first records of a netdata file under a net blob.
             use kairos::engine::evalnet::{Net, NI};
@@ -5467,4 +5469,131 @@ mod sampler {
 ".into()
         }
     }
+}
+
+/// `treegen out-prefix threads nodes per_root seconds seed games.jsonl...`: `nnuedata`-format records
+/// (.rec/.idx/.brd/.ft1) of positions inside searches of `nodes` nodes from random positions of the
+/// games, labelled by what their own subtrees returned. Header: score, bound + 4 x depth (0 exact,
+/// 1 at least, 2 at most), root number (-1 - root where captures are pending), and the gain
+/// quiescence would add to the static evaluation. Positions in check are left out (never evaluated).
+/// TREE_NET=file: the searches use that network. TREE_LABEL=nodes: positions quiescence evaluated
+/// instead, each labelled by a search of its own of that many nodes with the embedded network.
+/// TREE_FROM=game|beside (with TREE_LABEL): the game positions themselves, or positions a random turn
+/// beside the game, no search between. TREE_LEAVES=1: the same positions with their static evaluations as the score (for a bigger
+/// network to label). TREE_CHECKS=1: those in check (evaluated at quiescence's last ply) instead of those that are not.
+#[cfg(feature = "treegen")]
+fn treegen(args: &[String], out: &mut impl Write) {
+    use kairos::engine::ab::{AlphaBeta, TREE};
+    use kairos::engine::{hce, nnue, Limits, OptionValue};
+    let v = |i: usize| args[i].parse::<usize>().unwrap();
+    let (threads, nodes, per_root, seconds, seed) = (v(1), v(2), v(3), v(4), v(5) as u64);
+    let mut all: Vec<String> = Vec::new();
+    for f in &args[6..] {
+        all.extend(std::fs::read_to_string(f).expect("games").lines().filter(|l| !l.trim().is_empty()).map(String::from));
+    }
+    let net = std::env::var("TREE_NET").ok();
+    let label: Option<u64> = std::env::var("TREE_LABEL").ok().map(|v| v.parse().expect("TREE_LABEL"));
+    let from = std::env::var("TREE_FROM").ok();
+    assert!(from.is_none() || label.is_some(), "TREE_FROM needs TREE_LABEL");
+    let checks = std::env::var_os("TREE_CHECKS").is_some();
+    let leaves = label.is_some() || std::env::var_os("TREE_LEAVES").is_some();
+    let seen: [std::sync::atomic::AtomicUsize; 2] = Default::default();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let open = |e: &str| std::io::BufWriter::new(std::fs::File::create(format!("{}.{e}", args[0])).unwrap());
+    let sink = std::sync::Mutex::new((open("rec"), open("idx"), open("brd"), open("ft1"), [0u64; 3]));
+    let t0 = Instant::now();
+    std::thread::scope(|sc| for _ in 0..threads {
+        let (all, next, sink, net, seen, from) = (&all, &next, &sink, &net, &seen, &from);
+        std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(sc, move || {
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            let vals = kairos::engine::local::values_from(&hce::tuned_weights()[hce::fi::MAT_A..hce::fi::MAT_A + 10]);
+            let vals1 = kairos::engine::local::values_lone(&hce::tuned_weights());
+            let engine = || {
+                let mut e = AlphaBeta::new();
+                e.set_option("Hash", &OptionValue::Int(16));
+                e.set_option("MateVerify", &OptionValue::Str("counted".into()));
+                e
+            };
+            let (mut e, mut labeller) = (engine(), engine());
+            if let Some(f) = net {
+                assert!(e.set_option("EvalFile", &OptionValue::Str(f.clone())), "TREE_NET");
+            }
+            loop {
+                let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if t0.elapsed().as_secs() as usize >= seconds { break; }
+                let z = (seed.wrapping_mul(0x1_0000_0001) + k as u64 + 1).wrapping_mul(0x9e3779b97f4a7c15);
+                let z = (z ^ (z >> 31)).wrapping_mul(0xbf58476d1ce4e5b9);
+                let mut st = Vec::new();
+                let _ = replay_game(&all[(z >> 24) as usize % all.len()], |s, _, _| st.push(s.clone()));
+                if st.len() < 4 { continue; }
+                let root = st[(z & 0xff_ffff) as usize % st.len()].clone();
+                e.new_game();
+                let got = match from.as_deref() {
+                    // The game's position itself, or one a turn beside the game: a random one of the
+                    // 24 the search would try first.
+                    Some("game") => vec![(0.0, root.clone(), 0, 0, 0)],
+                    Some("beside") => {
+                        let acts = e.node_order(&root, 24);
+                        let Some(a) = acts.get((z >> 40) as usize % acts.len().max(1)) else { continue };
+                        let mut c = root.clone();
+                        if !a.iter().all(|&m| { let m = kairos::core::action::ExtMove::resolve(m, &c); c.apply_ext::<false>(m) }) || !c.submit::<false>() { continue; }
+                        vec![(0.0, c, 0, 0, 0)]
+                    }
+                    Some(x) => panic!("TREE_FROM {x}"),
+                    None => {
+                        TREE.with_borrow_mut(|t| { *t = Default::default(); t.cap = per_root; t.leaves = leaves; t.rng = z | 1; });
+                        e.find_best_move(&root, &Limits { nodes: Some(nodes as u64), ..Default::default() }, &stop, &mut |_| {});
+                        let got = TREE.with_borrow_mut(|t| { t.cap = 0; std::mem::take(&mut t.got) });
+                        // (A decided root teaches little.)
+                        if e.last_score().abs() > 20000 { continue; }
+                        got
+                    }
+                };
+                let mut buf = Vec::new();
+                for (_, s, score, bound, depth) in got {
+                    let check = s.has_phantom_check();
+                    seen[check as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if check != checks { continue; }
+                    let (mut score, mut depth) = (score, depth);
+                    if let Some(n) = label {
+                        labeller.new_game();
+                        if labeller.find_best_move(&s, &Limits { nodes: Some(n), ..Default::default() }, &stop, &mut |_| {}).is_none() { continue; }
+                        (score, depth) = (labeller.last_score(), 0);
+                    }
+                    let p = s.get_present();
+                    let (a, z) = s.get_active_range();
+                    let h = s.get_board_size().1;
+                    // What quiescence adds to the static evaluation here (as in `qsearch_inner`).
+                    let lone = a == z && s.get_board_size() == (8, 8);
+                    let g: i32 = (a..=z).filter(|&l| s.get_timeline_end(l) == p).map(|l| kairos::engine::local::capture_gain(s.board(l, p.0, p.1), p.1, h, if lone { &vals1 } else { &vals })).sum();
+                    let add = match z - a + 1 { _ if lone => g * 5 / 4, 2 => g * 2, 3 | 4 => g * 3 / 2, _ => g * 5 / 4 };
+                    let dense = nnue::dense(&hce::sides(&s), &s);
+                    let mut fb = [0u16; nnue::MAX_BOARD_FEATURES];
+                    let boards: Vec<(u8, Vec<u16>)> = nnue::boards(&s).map(|bi| { let n = nnue::board_features(bi.board, h, p.1, &mut fb); (bi.role, fb[..n].to_vec()) }).collect();
+                    buf.push(([score.clamp(-20000, 20000) as f32, (bound as i32 + 4 * depth) as f32, if add > 0 { -1.0 - k as f32 } else { k as f32 }, add as f32], dense, h, boards));
+                }
+                let mut o = sink.lock().unwrap();
+                let (rec, idx, brd, ftr, c) = &mut *o;
+                for (head, dense, h, boards) in &buf {
+                    for x in head { rec.write_all(&x.to_le_bytes()).unwrap(); }
+                    for x in dense { rec.write_all(&x.to_le_bytes()).unwrap(); }
+                    idx.write_all(&c[1].to_le_bytes()).unwrap();
+                    idx.write_all(&0u64.to_le_bytes()).unwrap();
+                    for (role, f) in boards {
+                        brd.write_all(&(c[0] as u32).to_le_bytes()).unwrap();
+                        brd.write_all(&(*role as u16 | (*h as u16) << 8).to_le_bytes()).unwrap();
+                        brd.write_all(&(f.len() as u16).to_le_bytes()).unwrap();
+                        brd.write_all(&c[2].to_le_bytes()).unwrap();
+                        for x in f { ftr.write_all(&x.to_le_bytes()).unwrap(); }
+                        c[2] += f.len() as u64;
+                        c[1] += 1;
+                    }
+                    c[0] += 1;
+                }
+            }
+        }).unwrap();
+    });
+    let mut o = sink.into_inner().unwrap();
+    for w in [&mut o.0, &mut o.1, &mut o.2, &mut o.3] { w.flush().unwrap(); }
+    writeln!(out, "{} records from {} roots -> {}.* (sampled out of check, in check: {:?})", o.4[0], next.load(std::sync::atomic::Ordering::Relaxed), args[0], seen).unwrap();
 }

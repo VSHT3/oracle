@@ -941,6 +941,45 @@ impl KnownCache {
     }
 }
 
+/// Positions searched inside the tree, sampled for training (`ktools treegen`, feature
+/// `treegen`): each with the score its own subtree returned and which side of it is known (0
+/// exact, 1 at least, 2 at most). A weighted reservoir: a node a ply deeper counts 1.7 times.
+#[cfg(feature = "treegen")]
+#[derive(Default)]
+pub struct Tree {
+    /// Sample the positions quiescence evaluates instead.
+    pub leaves: bool,
+    pub cap: usize,
+    pub rng: u64,
+    pub got: Vec<(f64, State, i32, u8, i32)>,
+}
+#[cfg(feature = "treegen")]
+const TREE_MIN_DEPTH: i32 = 3;
+#[cfg(feature = "treegen")]
+impl Tree {
+    fn offer(&mut self, s: &State, score: i32, bound: u8, depth: i32) {
+        if self.cap == 0 {
+            return;
+        }
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        let u = ((self.rng >> 11) as f64 + 1.0) / (1u64 << 53) as f64;
+        // Exponential keys: the smallest `cap` of them are a sample by weight.
+        let key = -u.ln() / 1.7f64.powi(depth - TREE_MIN_DEPTH);
+        if self.got.len() < self.cap {
+            self.got.push((key, s.clone(), score, bound, depth));
+            return;
+        }
+        let (i, worst) = self.got.iter().enumerate().map(|(i, g)| (i, g.0)).max_by(|a, b| a.1.total_cmp(&b.1)).expect("cap > 0");
+        if key < worst {
+            self.got[i] = (key, s.clone(), score, bound, depth);
+        }
+    }
+}
+#[cfg(feature = "treegen")]
+thread_local! { pub static TREE: std::cell::RefCell<Tree> = Default::default(); }
+
 pub struct AlphaBeta {
     /// Static ordering scores of boards' physical moves, by `HcInfo::phys_tag` (see
     /// `PhysStatic`).
@@ -1057,6 +1096,11 @@ pub struct AlphaBeta {
     /// With a fixed movetime: start another depth while any time is left, rather than only when
     /// it can finish (the deadline aborts it, and what it found so far counts). Our fork (`FullTime`).
     full_time: bool,
+    /// A fixed movetime is an average: a settled turn stops early, an unsettled one may take up to
+    /// this many percent of it (`FlexTime`; 0: every turn takes it exactly).
+    flex_time: u64,
+    /// Time counted in nodes, this many a millisecond (`NodesTime`, tests on a busy machine).
+    nodes_time: u64,
     /// Root actions playing any of these moves are not searched (`set_root_exclude`).
     root_exclude: Vec<FullMove>,
     /// Only root actions this allows are searched (`set_root_require`).
@@ -1637,6 +1681,8 @@ impl AlphaBeta {
             multipv: 1,
             own_book: false,
             full_time: true,
+            flex_time: 0,
+            nodes_time: 0,
             root_exclude: Vec::new(),
             root_require: None,
             mate_verify: MateVerify::Auto,
@@ -3280,9 +3326,10 @@ impl AlphaBeta {
                 b.actions = 1 << 22;
                 b.steps = 1 << 24;
                 recheck = 1 << 16;
-                // A fixed movetime spends at most a quarter of it here, as a game does: with a
-                // thousand root actions the whole second would leave no time for depth 1.
-                b.deadline = Some(now + game_cap.map_or(ms(ROOT_SCAN_ANALYSIS_MS), |c| c.min(ms(ROOT_SCAN_ANALYSIS_MS))));
+                // A fixed movetime is a game's move too (the browser gives its turns one): a clock's
+                // share. A quarter of it, as before, was spent here on every turn with some six
+                // timelines, before depth 1, on one thread.
+                b.deadline = Some(now + plan.map_or(ms(ROOT_SCAN_ANALYSIS_MS), |p| ms((p.optimum / ROOT_SCAN_MORE_DIV).min(ROOT_SCAN_MORE_CAP_MS))));
             }
             MateVerify::Millis(n) => {
                 b.actions = 1 << 22;
@@ -3920,10 +3967,14 @@ impl AlphaBeta {
         // Royal captures are threatened: standing pat is unsound, so search evasions (the
         // static evaluation only matters at the depth limit).
         if in_check && leaf {
+            #[cfg(feature = "treegen")]
+            TREE.with_borrow_mut(|t| if t.leaves { t.offer(s, 0, 3, TREE_MIN_DEPTH) });
             return self.static_eval(s);
         }
         if !in_check {
             let stand = self.static_eval(s);
+            #[cfg(feature = "treegen")]
+            TREE.with_borrow_mut(|t| if t.leaves { t.offer(s, stand, 0, TREE_MIN_DEPTH) });
             if stand >= beta {
                 return stand;
             }
@@ -4263,6 +4314,11 @@ impl AlphaBeta {
         let saved = self.hist_chk;
         let v = self.negamax_inner(s, depth, ply, alpha, beta, pv);
         self.hist_chk = saved;
+        #[cfg(feature = "treegen")]
+        if depth >= TREE_MIN_DEPTH && ply > 0 && !self.aborted && self.excluded.is_none() {
+            let bound = if v <= alpha { 2 } else if v >= beta { 1 } else { 0 };
+            TREE.with_borrow_mut(|t| if !t.leaves { t.offer(s, v, bound, depth) });
+        }
         v
     }
 
@@ -5855,6 +5911,11 @@ impl AlphaBeta {
             self.full_time = value.as_f64().is_some_and(|x| x != 0.0);
             return true;
         }
+        if key == "FlexTime" || key == "NodesTime" {
+            let v = value.as_f64().unwrap_or(0.0).max(0.0) as u64;
+            *(if key == "FlexTime" { &mut self.flex_time } else { &mut self.nodes_time }) = v;
+            return true;
+        }
         if key == "OwnBook" {
             self.own_book = match value {
                 OptionValue::Bool(b) => *b,
@@ -6026,9 +6087,17 @@ impl AlphaBeta {
             }
         }
         let start = Instant::now();
-        let plan = TimePlan::new(limits, Self::mandatory_boards(root), root.active_timelines());
-        let deadline = plan.as_ref().map(|p| start + Duration::from_millis(p.maximum.saturating_sub(5).max(1)));
-        self.begin_search(stop, limits.nodes, deadline);
+        let plan = match limits.movetime {
+            Some(mt) if self.flex_time > 0 => Some(TimePlan::flex(mt, self.flex_time)),
+            _ => TimePlan::new(limits, Self::mandatory_boards(root), root.active_timelines()),
+        };
+        let mut deadline = plan.as_ref().map(|p| start + Duration::from_millis(p.maximum.saturating_sub(5).max(1)));
+        let mut node_limit = limits.nodes;
+        if let (Some(p), true) = (&plan, self.nodes_time > 0) {
+            node_limit = Some(p.maximum * self.nodes_time);
+            deadline = None;
+        }
+        self.begin_search(stop, node_limit, deadline);
         // Enumerating actions stops at the deadline or when told to stop (see `interrupted`).
         let _interrupt = interrupt_on(stop, deadline);
         let max_depth = limits.depth.unwrap_or(64) as i32;
@@ -6706,8 +6775,9 @@ impl AlphaBeta {
                 // started past 0.65 of the target.
                 // One action taking nearly all the nodes of a stable search is settled.
                 let settled = if effort > ROOT_EFFORT_HIGH && changes < 0.5 { ROOT_EFFORT_SCALE } else { 1.0 };
-                if elapsed * 1000.0 > p.target(falling, instability) * 0.65 * settled {
-                    if elapsed * 1000.0 >= p.free as f64 {
+                let used = if self.nodes_time > 0 { self.nodes as f64 / self.nodes_time as f64 } else { elapsed * 1000.0 };
+                if used > p.target(falling, instability) * 0.65 * settled {
+                    if used >= p.free as f64 {
                         break;
                     }
                     on_free = true;
@@ -6732,7 +6802,7 @@ impl AlphaBeta {
                 // movetime: start it anyway, the time is paid for).
                 let spent = start.elapsed();
                 let left = d.saturating_duration_since(Instant::now());
-                let fixed = plan.is_some_and(|p| !p.clock);
+                let fixed = plan.is_some_and(|p| !p.clock) || self.flex_time > 0;
                 if left < spent && !(self.full_time && fixed && left.as_millis() > 20) {
                     if spent.as_millis() as u64 >= free {
                         break;

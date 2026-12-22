@@ -83,6 +83,8 @@ pub fn run(engine: AlphaBeta) {
                 out(&format!("option name MultiPV type spin default 1 min 1 max {}", super::ab::MAX_MULTIPV));
                 out("option name OwnBook type check default false");
                 out("option name FullTime type check default true");
+                out("option name FlexTime type spin default 0 min 0 max 1000");
+                out("option name NodesTime type spin default 0 min 0 max 1000000");
                 out("option name MateVerify type string default auto");
                 out("option name Skill Level type spin default 8 min 1 max 8");
                 out("option name EvalFile type string default <empty>");
@@ -180,6 +182,7 @@ pub fn run(engine: AlphaBeta) {
                     let mut eng = engine.lock().unwrap();
                     eng.set_game_history(&keys);
                     let best = eng.find_best_move(&s, &limits, &stop, &mut |msg| out(&format!("info {}", msg)));
+                    out(&format!("info string spent {} nodes", eng.last_search_nodes()));
                     let reply = match best {
                         Some(act) => {
                             let mut text = String::from("bestmove");

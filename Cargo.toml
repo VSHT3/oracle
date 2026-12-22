@@ -30,6 +30,8 @@ path = "src/bin/tune.rs"
 
 [features]
 prof = []
+# `ktools treegen`: training positions sampled from inside searches. Off, no trace of it.
+treegen = []
 # The site's rule variants (Atomic, Duck, Hex: src/variant). Off, the build has no trace of them;
 # on, it only adds that module and its API commands (the standard engine is the same code).
 variants = []

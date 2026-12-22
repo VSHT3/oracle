@@ -1,6 +1,7 @@
 //! SPRT match harness: plays colour-swapped opening pairs between NEW and BASE 5DUCI engines,
 //! referees every action with the kairos rules core and stops on a pentanomial GSPRT decision.
 //! sprt --new <cmd> --base <cmd> [--book f | --book-plies N [--book-margin M] [--unpaired]] [--tc B+I[/dD][/tT] [--tc-new B+I...]] [--games-out f]
+//! --nodes N [--nodes-new M]: fixed nodes a move (NEW M of them: what a doubling is worth).
 //! --tc-new: NEW plays on its own clock (time odds, e.g. teacher games), BASE on --tc.
 //! --unpaired: each game of a pair gets its own generated opening (self-play data: identical
 //! deterministic engines would otherwise replay the same game with colours swapped).
@@ -246,6 +247,8 @@ struct Proc {
     /// The engine's last `STDERR_TAIL` stderr lines, and the thread collecting them.
     stderr: Arc<Mutex<VecDeque<String>>>,
     stderr_reader: Option<JoinHandle<()>>,
+    /// Nodes of its searches and how many there were ("info string spent N nodes").
+    spent: (u64, u64),
 }
 
 /// Stderr lines kept per engine: a panic message with its backtrace.
@@ -320,7 +323,7 @@ impl Proc {
                 t.push_back(line);
             }
         });
-        let mut p = Proc { child, stdin, rx, name: name.into(), last_score: None, tl_scale: false, last_depth: None, last_pv: None, stderr, stderr_reader: Some(stderr_reader) };
+        let mut p = Proc { child, stdin, rx, name: name.into(), last_score: None, tl_scale: false, last_depth: None, last_pv: None, stderr, stderr_reader: Some(stderr_reader), spent: (0, 0) };
         p.send("5duci")?;
         p.wait_for("5duciok", Duration::from_secs(30))?;
         p.send("setoption name debug value false")?;
@@ -347,6 +350,9 @@ impl Proc {
                 }
                 Ok(l) if prefix == "bestmove" && l.starts_with("nobestmove") => return Ok(l),
                 Ok(l) => {
+                    if let Some(n) = l.strip_prefix("info string spent ").and_then(|r| r.split(' ').next()?.parse::<u64>().ok()) {
+                        self.spent = (self.spent.0 + n, self.spent.1 + 1);
+                    }
                     if l.starts_with("info")
                         && let Some(sc) = info_score(&l) {
                             self.last_score = Some(sc);
@@ -387,6 +393,9 @@ impl Proc {
 }
 impl Drop for Proc {
     fn drop(&mut self) {
+        if self.spent.1 > 0 {
+            println!("{}: {} nodes a move over {} moves", self.name, self.spent.0 / self.spent.1, self.spent.1);
+        }
         let _ = self.send("quit");
         std::thread::sleep(Duration::from_millis(5));
         let _ = self.child.kill();
@@ -404,6 +413,8 @@ struct Config {
     new_options: Vec<String>,
     base_options: Vec<String>,
     go: String,
+    /// NEW's own `go` in a node-odds match (`--nodes-new`, with `--nodes`).
+    go_new: Option<String>,
     /// Fixed-node self-play (--nodes N --unpaired): each search gets N +-15% nodes, so games
     /// from the same opening still diverge.
     jitter_nodes: Option<u64>,
@@ -759,7 +770,7 @@ fn play_game(cfg: &Config, procs: &mut [Option<Proc>; 2], op: &Opening, new_firs
                     x ^= x >> 33;
                     format!("go nodes {}", n * 85 / 100 + x % (n * 30 / 100 + 1))
                 }
-                None => cfg.go.clone(),
+                None => cfg.go_new.clone().filter(|_| side == 0).unwrap_or_else(|| cfg.go.clone()),
             },
         };
         let t0 = Instant::now();
@@ -936,10 +947,11 @@ fn main() {
         new_options: args_all(&args, "--new-option"),
         base_options: args_all(&args, "--base-option"),
         go: go.clone(),
+        go_new: arg(&args, "--nodes-new").map(|n| format!("go nodes {}", n)),
         jitter_nodes: if unpaired && clock.is_none() { arg(&args, "--nodes").and_then(|v| v.parse().ok()) } else { None },
         clock,
         clock_new,
-        timeout: Duration::from_millis(budget_ms * 4 + 10000),
+        timeout: Duration::from_millis(budget_ms * 4 + 60_000),
         max_actions,
     };
     let lower = (beta / (1.0 - alpha)).ln();
